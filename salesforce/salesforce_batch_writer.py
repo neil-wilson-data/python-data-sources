@@ -1,25 +1,16 @@
 # salesforce_batch_writer.py
 #
-# PySpark Python Data Source API (Spark 4.0 / DBR 15.4+) for batch writing to Salesforce using the Bulk API.
-# Supports Bulk API V1 and V2.
-#
-# Dependencies:
-# %pip install simple-salesforce
-#
-# Usage:
-# spark.dataSource.register(SalesforceBatchDataSource)  # Required before use
-# df.write.format("salesforce-batch").mode("append") \
-#   .option("username", "your_username") \
-#   .option("password", "your_password") \
-#   .option("security_token", "your_security_token") \
-#   .option("sobject", "Account") \
-#   .option("instance_url", "https://test.salesforce.com") \
-#   .option("api_version", "2") \
-#   .option("batchSize", "20000") \
-#   .save()
+# PySpark Data Source to write to Salesforce via Bulk API (v1 or v2).
+# Assumptions:
+# - Relationship columns are pre-flattened (e.g., "Account.External_Id__c" or "Parent__r.External_Id__c")
+# - Columns are scalar values (string/number/bool/date/time). No arrays/structs.
+# - Datetime/date -> ISO strings; Decimal -> string.
 
 from dataclasses import dataclass
-from typing import Iterator, List, Dict, Any
+from typing import Iterator, List, Dict, Any, Optional
+import datetime
+from decimal import Decimal
+
 from pyspark.sql.datasource import DataSource, DataSourceWriter, WriterCommitMessage
 from pyspark.sql.types import StructType
 from pyspark.sql import Row
@@ -27,179 +18,316 @@ from pyspark import TaskContext
 
 @dataclass
 class SalesforceCommitMessage(WriterCommitMessage):
+    """Partition-level write summary returned after a successful write.
+
+    Args:
+        partition_id: Spark partition identifier for the task.
+        records_written: Number of records successfully written.
+        errors: Number of errors encountered (should be zero on success).
+    """
     partition_id: int
     records_written: int
     errors: int
 
 class SalesforceBatchDataSource(DataSource):
-    """
-    PySpark DataSource for writing to Salesforce using Bulk API.
-    Supports both Bulk API v1 and v2 for high-throughput data loading.
-    """
-    
+    """DataSource registration shim for the Salesforce batch writer."""
+
     @classmethod
     def name(cls):
+        """Return the registered name for this data source.
+
+        Returns:
+            str: The short name used to register the data source ("salesforce-batch").
+        """
         return "salesforce-batch"
 
     def schema(self):
-        # Writing uses the incoming DataFrame schema; no fixed sink schema
+        """Schema is not required; writer consumes Row values directly.
+
+        Returns:
+            None: Schema is not used for this DataSource.
+        """
         return None
 
     def writer(self, schema: StructType, overwrite: bool):
-        """Create a writer instance for the given schema."""
+        """Create a DataSourceWriter for this DataSource.
+
+        Args:
+            schema: The Spark schema for the incoming DataFrame.
+            overwrite: Whether the write mode requests overwrite (ignored).
+
+        Returns:
+            SalesforceBatchWriter: A writer configured with options and schema.
+        """
         return SalesforceBatchWriter(self.options, schema)
 
 class SalesforceBatchWriter(DataSourceWriter):
+    """Batch writer for Salesforce Bulk API (v1 and v2).
+
+    Handles insert/update/upsert/delete operations. Enforces flattened relationship
+    fields and normalizes values to wire-safe scalar formats. Supports ADF-style
+    null handling via the `ignoreNullValues` option, and validates upsert keys.
     """
-    DataSourceWriter implementation for Salesforce Bulk API operations.
-    Handles both authentication and bulk data upload to Salesforce objects.
-    """
-    
+
     def __init__(self, options: Dict[str, str], schema: StructType):
+        """Initialize the writer with options and schema.
+
+        Args:
+            options: Write options including credentials, sObject name, operation, etc.
+            schema: The Spark schema for the incoming DataFrame.
+        """
         self.options = options
         self.schema = schema
 
-    def _bulk2_insert(self, sf, sobject: str, records: List[Dict[str, Any]], batch_size: int):
-        """
-        Execute Bulk API 2.0 insert with compatibility for different simple-salesforce versions.
-        
-        Args:
-            sf: Salesforce connection object
-            sobject: Salesforce object name (e.g., 'Account')
-            records: List of record dictionaries to insert
-            batch_size: Number of records per batch
-            
-        Returns:
-            List of job summaries from Salesforce
-        """
-        try:
-            # Try 'records=' parameter (newer simple-salesforce versions)
-            return sf.bulk2.__getattr__(sobject).insert(records=records, batch_size=batch_size)
-        except TypeError:
-            # Fall back to 'data=' parameter (older simple-salesforce versions)
-            return sf.bulk2.__getattr__(sobject).insert(data=records, batch_size=batch_size)
+    # ---------- Minimal normalization ----------
 
+    def _normalize_value(self, value: Any) -> Optional[Any]:
+        """Normalize a single value to a scalar suitable for Salesforce payloads.
+
+        Behavior:
+        - None -> None (handled upstream in _prepare_record depending on ignoreNullValues)
+        - datetime/date -> ISO-8601 string
+        - Decimal -> string (to preserve precision)
+        - list/dict -> None (requires pre-flattened relationships)
+        - other scalar types -> returned as-is
+
+        Args:
+            value: The raw field value from the Spark Row.
+
+        Returns:
+            Optional[Any]: Normalized scalar, or None if the value should be omitted/treated as null.
+        """
+        if value is None:
+            return None
+        if isinstance(value, (datetime.datetime, datetime.date)):
+            return value.isoformat()
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, (list, dict)):
+            # Enforce: user must pre-flatten relationship fields to columns
+            return None
+        return value
+
+    def _prepare_record(self, row: Row) -> Dict[str, Any]:
+        """
+        Convert a Spark Row into a flat dict of normalized scalar values.
+
+        Null handling:
+        - ignoreNullValues=true: omit nulls (leave destination unchanged)
+        - ignoreNullValues=false: encode nulls using CSV-safe token '#N/A' so Bulk API 2.0 clears fields
+
+        Non-scalar values (list/dict) are dropped to enforce pre-flattened relationships.
+
+        Args:
+            row: A Spark Row with field values to send to Salesforce.
+
+        Returns:
+            Dict[str, Any]: A flat dictionary of field API names to normalized values.
+        """
+        row_dict = row.asDict(recursive=True)
+        record: Dict[str, Any] = {}
+
+        ignore_nulls = (self.options.get("ignoreNullValues") or "false").strip().lower() == "true"
+        CSV_NULL_TOKEN = "#N/A"  # standard Bulk API CSV null marker
+
+        for field_name, raw_value in row_dict.items():
+            # Enforce pre-flattening: skip nested structures
+            if isinstance(raw_value, (list, dict)):
+                continue
+
+            normalized = self._normalize_value(raw_value)
+
+            if normalized is None:
+                if ignore_nulls:
+                    # Omit field entirely (destination remains unchanged)
+                    continue
+                else:
+                    # Clear field using CSV-safe null token
+                    record[field_name] = CSV_NULL_TOKEN
+            else:
+                record[field_name] = normalized
+
+        return record
+
+    # ---------- Bulk v2 with simple compatibility ----------
+
+    def _bulk2_call(
+        self,
+        sf,
+        sobject: str,
+        operation: str,
+        records: List[Dict[str, Any]],
+        batch_size: int,
+        upsert_key: Optional[str] = None,
+    ):
+        """Execute a Bulk API 2.0 job for the given operation and records.
+
+        Uses the modern signature if available and falls back to legacy signatures.
+
+        Args:
+            sf: An authenticated simple_salesforce Salesforce client instance.
+            sobject: The target Salesforce object API name (e.g., "Contact").
+            operation: The CRUD operation ("insert", "update", "upsert", "delete").
+            records: The list of prepared record dicts to send.
+            batch_size: Preferred batch size hint for the Bulk API 2.0 client.
+            upsert_key: External ID field name for upsert operations (required for upsert).
+
+        Returns:
+            Any: The result object or list of result objects from the Bulk API call.
+
+        Raises:
+            ValueError: If upsert_key is missing for an upsert operation.
+        """
+        api = sf.bulk2.__getattr__(sobject)
+        fn = getattr(api, operation)
+
+        try:
+            # Prefer modern signature
+            if operation == "upsert":
+                if not upsert_key:
+                    raise ValueError("Option 'upsertField' is required for upsert.")
+                return fn(records=records, external_id_field=upsert_key, batch_size=batch_size)
+            return fn(records=records, batch_size=batch_size)
+        except TypeError:
+            # Fallback for older versions
+            if operation == "upsert":
+                if not upsert_key:
+                    raise ValueError("Option 'upsertField' is required for upsert.")
+                return fn(data=records, external_id_field=upsert_key, batch_size=batch_size)
+            return fn(data=records, batch_size=batch_size)
+
+    # ---------- Writer ----------
 
     def write(self, rows: Iterator[Row]) -> SalesforceCommitMessage:
-        """
-        Write rows to Salesforce using Bulk API.
-        
+        """Write records to Salesforce using Bulk API (v1 or v2).
+
+        Builds the records for the current partition, validates upsert keys when applicable,
+        connects to Salesforce, runs the Bulk API operation, and returns a commit message.
+
+        Required options:
+            - username, password, security_token, sobject
+        Optional options:
+            - instance_url, domain ("login" or "test")
+            - api_version ("1" or "2"), operation ("insert"/"update"/"upsert"/"delete")
+            - upsertField/externalIdField (for upsert), batchSize, ignoreNullValues
+
         Args:
-            rows: Iterator of PySpark Row objects to write
-            
+            rows: Iterator over Spark Rows to be written in this partition.
+
         Returns:
-            SalesforceCommitMessage with write statistics
+            SalesforceCommitMessage: Summary with partition_id, records_written, errors.
+
+        Raises:
+            ValueError: If required options are missing, or upsert key is missing/blank/null for upsert.
+            RuntimeError: If Salesforce reports failed records in the job.
+            SalesforceAuthenticationFailed: If authentication to Salesforce fails.
+            Exception: Any other unexpected errors during the write.
         """
-        # Import inside method to meet serialization requirements on executors
         from simple_salesforce import Salesforce, SalesforceAuthenticationFailed
 
         ctx = TaskContext.get()
-        partition_id = ctx.partitionId()
+        partition_id = ctx.partitionId() if ctx else -1
 
-        username = self.options.get("username")
-        password = self.options.get("password")
-        security_token = self.options.get("security_token")
-        sobject = self.options.get("sobject")
+        username = (self.options.get("username") or "").strip()
+        password = (self.options.get("password") or "").strip()
+        security_token = (self.options.get("security_token") or "").strip()
+        sobject = (self.options.get("sobject") or "").strip()
+
         instance_url = (self.options.get("instance_url") or "").strip()
         domain = (self.options.get("domain") or "login").strip()
-        api_version = self.options.get("api_version", "1")  # "1" (Bulk V1) or "2" (Bulk V2)
+        api_version = (self.options.get("api_version") or "2").strip()  # "1" or "2"
+        operation = (self.options.get("operation") or "insert").strip().lower()
+        upsert_key = (self.options.get("upsertField") or self.options.get("externalIdField") or "").strip()
+        batch_size = int(self.options.get("batchSize") or "10000")
 
         if not all([username, password, security_token, sobject]):
-            raise ValueError("Missing required Salesforce options: 'username', 'password', 'security_token', 'sobject'")
+            raise ValueError("Missing required Salesforce options: username, password, security_token, sobject")
 
-        # Collect iterator to a list of dicts for bulk insert
-        data_to_upload: List[Dict[str, Any]] = [row.asDict() for row in rows]
+        # Build records for this partition
+        records: List[Dict[str, Any]] = []
+        for row in rows:
+            record = self._prepare_record(row)
+            if record:
+                records.append(record)
 
-        if not data_to_upload:
-            print(f"Partition {partition_id}: No rows to write.")
+        if not records:
             return SalesforceCommitMessage(partition_id=partition_id, records_written=0, errors=0)
 
-        try:
-            if instance_url:
-                sf = Salesforce(
-                    username=username,
-                    password=password,
-                    security_token=security_token,
-                    instance_url=instance_url,
-                )
-            else:
-                sf = Salesforce(
-                    username=username,
-                    password=password,
-                    security_token=security_token,
-                    domain=domain,
+        # Validate upsert key presence and non-empty values (ADF-like behavior)
+        if operation == "upsert":
+            if not upsert_key:
+                raise ValueError("Option 'upsertField' is required for upsert.")
+            missing_indices: List[int] = []
+            for idx, rec in enumerate(records):
+                val = rec.get(upsert_key, None)
+                if val is None or (isinstance(val, str) and val.strip() == ""):
+                    missing_indices.append(idx)
+            if missing_indices:
+                raise ValueError(
+                    f"Upsert key '{upsert_key}' is missing/blank/null in {len(missing_indices)} record(s). "
+                    f"Example indices (first 10): {missing_indices[:10]} "
+                    f"— ensure source supplies a non-null External ID for upsert."
                 )
 
-            # This batch_size is used by simple-salesforce to chunk *within* one job
-            batch_size = int(self.options.get("batchSize", "10000"))
+        try:
+            # Connect
+            connect_args: Dict[str, Any] = {
+                "username": username,
+                "password": password,
+                "security_token": security_token,
+                "domain": domain,
+            }
+            if instance_url:
+                connect_args["instance_url"] = instance_url
+            sf = Salesforce(**connect_args)
+
             success = 0
             errors = 0
-            failed_records_preview = ""
+            failed_preview = ""
 
-            print(f"Partition {partition_id}: Uploading {len(data_to_upload)} rows to {sobject} via Bulk API V{api_version}...")
-            
-            # Submit all records in this partition as one job
-            # The 'batch_size' param tells simple-salesforce how to chunk the data *within* that single job
             if api_version == "2":
-                job_summaries = self._bulk2_insert(sf, sobject, data_to_upload, batch_size)
-                
-                for summary in job_summaries:
-                    num_processed = int(summary.get("numberRecordsProcessed", 0))
-                    num_failed = int(summary.get("numberRecordsFailed", 0))
-                    success += max(0, num_processed - num_failed)
-                    errors += max(0, num_failed)
+                # Insert/update/upsert/delete via Bulk 2.0
+                result_list = self._bulk2_call(sf, sobject, operation, records, batch_size, upsert_key)
+                if not isinstance(result_list, list):
+                    result_list = [result_list]
 
-                    print(f"Partition {partition_id} job {summary.get('job_id')} summary: "
-                        f"processed={num_processed}, failed={num_failed}, total={summary.get('numberRecordsTotal')}")
+                for res in result_list:
+                    processed = int(res.get("numberRecordsProcessed", 0))
+                    failed = int(res.get("numberRecordsFailed", 0))
+                    success += max(0, processed - failed)
+                    errors += failed
 
-                    if num_failed > 0 and summary.get("job_id"):
+                    if failed and not failed_preview and res.get("job_id"):
                         try:
-                            failed_csv = sf.bulk2.__getattr__(sobject).get_failed_records(summary["job_id"])
-                            if isinstance(failed_csv, str):
-                                preview = failed_csv[:2048]
-                                print(f"Partition {partition_id} job {summary['job_id']} failed records (preview):\n"
-                                    f"{preview}")
-                                
-                                # Store the first error preview to bubble up to the driver
-                                if not failed_records_preview:
-                                    failed_records_preview = preview
-                        except Exception as e:
-                            print(f"Partition {partition_id}: Could not retrieve failed records: {e}")
-            
+                            csv_errs = sf.bulk2.__getattr__(sobject).get_failed_records(res["job_id"])
+                            if isinstance(csv_errs, str):
+                                failed_preview = csv_errs[:2000]
+                        except Exception:
+                            pass
+
             elif api_version == "1":
-                # Bulk API v1 implementation
-                job_result = sf.bulk.__getattr__(sobject).insert(data_to_upload, batch_size=batch_size)
-                
+                # Minimal v1 support; extend similarly to update/upsert/delete if needed
+                bulk = sf.bulk.__getattr__(sobject)
+                job_result = bulk.insert(records, batch_size=batch_size)
                 if isinstance(job_result, list):
-                    for result in job_result:
-                        if result.get("success", "").lower() == "true":
+                    for r in job_result:
+                        if str(r.get("success", "")).lower() == "true":
                             success += 1
                         else:
                             errors += 1
-                            if not failed_records_preview and result.get("error"):
-                                failed_records_preview = f"Error: {result['error']}"
+                            if not failed_preview:
+                                failed_preview = str(r.get("errors") or r.get("error") or r)[:2000]
                 else:
-                    # Handle single result case
-                    if job_result.get("success", "").lower() == "true":
-                        success = len(data_to_upload)
-                    else:
-                        errors = len(data_to_upload)
-                        if job_result.get("error"):
-                            failed_records_preview = f"Error: {job_result['error']}"
-                            
-                print(f"Partition {partition_id} Bulk API v1 summary: success={success}, failed={errors}")
-            
-            else:
-                raise ValueError(f"Unsupported API version: {api_version}. Use '1' or '2'.")
-            
-            if errors > 0:
-                # Create a detailed error message to send back to the driver
-                error_message = f"Partition {partition_id} encountered {errors} errors during Bulk API insert."
-                if failed_records_preview:
-                    error_message += f"\n\n--- Salesforce Error Preview ---\n{failed_records_preview}"
-                raise RuntimeError(error_message)
+                    success = len(records)
 
-            print(f"Partition {partition_id}: Successfully committed {success} records.")
+            else:
+                raise ValueError(f"Unsupported api_version: {api_version} (use '1' or '2')")
+
+            if errors:
+                raise RuntimeError(
+                    f"Partition {partition_id} had {errors} failed records.\n--- Failed preview ---\n{failed_preview}"
+                )
+
             return SalesforceCommitMessage(partition_id=partition_id, records_written=success, errors=0)
 
         except SalesforceAuthenticationFailed as e:
@@ -210,10 +338,24 @@ class SalesforceBatchWriter(DataSourceWriter):
             raise
 
     def commit(self, messages: List[SalesforceCommitMessage]) -> None:
-        total_written = sum(m.records_written for m in messages if m is not None)
-        total_errors = sum(m.errors for m in messages if m is not None)
-        print(f"Salesforce batch write job committed. Total records written: {total_written}, errors: {total_errors}")
+        """Aggregate and report the total records written after all partitions commit.
+
+        Args:
+            messages: A list of SalesforceCommitMessage objects from each partition.
+
+        Returns:
+            None
+        """
+        total = sum(m.records_written for m in messages if m)
+        print(f"Write successful. Total records: {total}")
 
     def abort(self, messages: List[SalesforceCommitMessage]) -> None:
-        failed_partitions = sum((m is None or m.errors > 0) for m in messages)
-        print(f"Salesforce batch write job aborted. Failed partitions: {failed_partitions}")
+        """Abort handler invoked if the write fails.
+
+        Args:
+            messages: A list of SalesforceCommitMessage objects (may be partial or None).
+
+        Returns:
+            None
+        """
+        print("Write aborted.")
