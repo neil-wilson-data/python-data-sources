@@ -30,7 +30,132 @@ class SalesforceCommitMessage(WriterCommitMessage):
     errors: int
 
 class SalesforceBatchDataSource(DataSource):
-    """DataSource registration shim for the Salesforce batch writer."""
+    """
+    A Salesforce batch datasource for PySpark to write to Salesforce sObjects via Bulk API (v1 or v2).
+
+    This datasource enables writing batch data from Spark DataFrames to Salesforce using Bulk API 2.0 by default,
+    with minimal support for Bulk API 1.0 inserts.
+
+    Name
+    ----
+    `salesforce-batch`
+
+    Notes
+    -----
+    - Requires the `simple-salesforce` library for Salesforce API integration.
+    - Write-only datasource: supports DataFrame batch write operations (no read operations).
+    - Relationship columns must be pre-flattened (e.g., "Account.Oracle_Id__c", "Parent__r.External_Id__c").
+    - Columns must be scalar values only (string/number/bool/date/time); arrays/structs are not supported.
+    - Datetime/date values are converted to ISO-8601 strings; Decimal is converted to string.
+    - Null handling is controlled by `ignoreNullValues`:
+      - "true": omit nulls (destination values remain unchanged)
+      - "false" (default): clear fields using a CSV-safe null token
+
+    Parameters
+    ----------
+    username : str
+        Salesforce username (email address)
+
+    password : str
+        Salesforce password
+
+    security_token : str
+        Salesforce security token (from Salesforce Setup)
+
+    sobject : str
+        Target Salesforce sObject API name (e.g., "Contact", "Account", "Custom__c")
+
+    instance_url : str, optional
+        Custom Salesforce instance URL (auto-detected via domain fallback if not provided)
+
+    domain : str, optional
+        Salesforce domain: "login" (production) or "test" (sandbox). Default: "login"
+
+    api_version : str, optional
+        "2" for Bulk API 2.0 (default), "1" for limited Bulk API 1.0 support (insert only)
+
+    operation : str, optional
+        "insert" (default), "update", "upsert", or "delete"
+
+    upsertField, externalIdField : str, optional
+        External ID field for upsert. Required when operation="upsert".
+        Ensure the field is configured as an External ID in Salesforce (or use your org’s external ID field).
+
+    batchSize : str, optional
+        Preferred batch size hint for Bulk API (default: "10000")
+
+    ignoreNullValues : str, optional
+        "true" to omit nulls; "false" to clear fields (default: "false")
+
+    Examples
+    --------
+    Register the Salesforce datasource:
+
+    >>> spark.dataSource.register(SalesforceBatchDataSource)
+
+    Load Salesforce credentials via Databricks Secrets:
+
+    >>> sf_creds = {}
+    >>> SF_USERNAME = dbutils.secrets.get(scope="neil-salesforce", key="username")
+    >>> SF_PASSWORD = dbutils.secrets.get(scope="neil-salesforce", key="password")
+    >>> SF_TOKEN = dbutils.secrets.get(scope="neil-salesforce", key="token")
+    >>> SF_DOMAIN = dbutils.secrets.get(scope="neil-salesforce", key="domain")  # "login" or "test"
+    >>> try:
+    ...     SF_INSTANCE_HOST = dbutils.secrets.get(scope="neil-salesforce", key="instance_host")
+    ...     SF_INSTANCE_URL = f"https://{SF_INSTANCE_HOST}"
+    ... except Exception:
+    ...     # Fallback to Salesforce login endpoints based on domain
+    ...     SF_INSTANCE_URL = "https://test.salesforce.com" if SF_DOMAIN == "test" else "https://login.salesforce.com"
+    >>> sf_creds = {
+    ...     "username": SF_USERNAME,
+    ...     "password": SF_PASSWORD,
+    ...     "security_token": SF_TOKEN,
+    ...     "instance_url": SF_INSTANCE_URL,
+    ...     "domain": SF_DOMAIN,
+    ... }
+
+    Prepare a DataFrame with flattened relationship column(s):
+
+    >>> from pyspark.sql.functions import col
+    >>> # contacts_df columns: FirstName, LastName, Email, AccountExtId
+    >>> df_ready = contacts_df.select(
+    ...     "FirstName",
+    ...     "LastName",
+    ...     "Email",  # Contact upsert key in this example
+    ...     col("AccountExtId").alias("Account.Oracle_Id__c")  # Link Contact -> Account by Account external ID
+    ... )
+
+    Upsert to Salesforce (Bulk API 2.0):
+
+    >>> (df_ready.write
+    ...  .format("salesforce-batch")
+    ...  .mode("append")
+    ...  .options(**sf_creds)
+    ...  .option("sobject", "Contact")
+    ...  .option("api_version", "2")
+    ...  .option("operation", "upsert")
+    ...  .option("upsertField", "Email")   # child field to upsert on. unique key
+    ...  # Optional tuning:
+    ...  # .option("ignoreNullValues", "true")  # omit nulls instead of clearing
+    ...  # .option("batchSize", "10000")
+    ...  .save()
+    ... )
+
+    Linking via a custom lookup relationship (example):
+
+    >>> df_ready = contacts_df.select(
+    ...     "FirstName",
+    ...     "LastName",
+    ...     "Email",
+    ...     col("ParentExtId").alias("Parent__r.External_Id__c")
+    ... )
+
+    Key Features
+    ------------
+    - Upsert key validation: fails early if the upsert key is missing/blank/null in any record.
+    - Partition-aware commit summary with records written and error counts.
+    - CSV-safe null token handling for Bulk API 2.0 when ignoreNullValues="false".
+    """
 
     @classmethod
     def name(cls):
